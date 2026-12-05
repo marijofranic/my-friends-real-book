@@ -235,7 +235,7 @@ body{font-family:Georgia,"Times New Roman",serif;user-select:none;-webkit-user-s
  const close=document.getElementById('closeBook');
  const narratorButton=document.getElementById('narratorButton');
  const shadow=document.getElementById('groundShadow');
- let narrationState='idle',currentAudio=null,narrationAbort=null,narrationUrl=null;
+ let narrationState='idle',currentAudio=null,narrationAbort=null,narrationUrl=null,currentUtterance=null,speechMode=false;
  let index=0,mode='cover',busy=false,gesture=null,turnTimer=null,openTimer=null,closeTimer=null;
 
  function setNarratorState(state){
@@ -243,22 +243,54 @@ body{font-family:Georgia,"Times New Roman",serif;user-select:none;-webkit-user-s
   narratorButton.classList.toggle('active',state==='speaking');
   narratorButton.classList.toggle('paused',state==='paused');
   narratorButton.classList.toggle('loading',state==='loading');
-  const label=state==='speaking'?'Pause AI narration':state==='paused'?'Resume AI narration':state==='loading'?'Preparing AI narration':'Read this page aloud';
+  const label=state==='speaking'?'Pause narration':state==='paused'?'Resume narration':state==='loading'?'Preparing narration':'Read this page aloud';
   narratorButton.setAttribute('aria-label',label);
-  narratorButton.title=label+' · AI-generated female narrator';
+  narratorButton.title=label;
  }
  function stopNarration(){
   if(narrationAbort){narrationAbort.abort();narrationAbort=null}
   if(currentAudio){currentAudio.pause();currentAudio.src='';currentAudio.load();currentAudio=null}
+  if(speechMode&&'speechSynthesis' in window){window.speechSynthesis.cancel()}
+  currentUtterance=null;speechMode=false;
   if(narrationUrl){URL.revokeObjectURL(narrationUrl);narrationUrl=null}
   setNarratorState('idle');
  }
+ function startDeviceNarration(text){
+  if(!('speechSynthesis' in window)||!('SpeechSynthesisUtterance' in window)){
+   throw new Error('This browser does not support built-in speech. Try Safari or Chrome on a device with voice support.');
+  }
+  const utterance=new SpeechSynthesisUtterance(text);
+  const voices=window.speechSynthesis.getVoices();
+  const preferredNames=/samantha|ava|serena|victoria|karen|moira|tessa|female|zira|susan|fiona|allison|siri/i;
+  const englishVoices=voices.filter(v=>/^en(-|_)/i.test(v.lang||''));
+  const preferred=englishVoices.find(v=>preferredNames.test(v.name))||englishVoices.find(v=>/natural|enhanced|premium/i.test(v.name))||englishVoices[0]||voices[0];
+  if(preferred)utterance.voice=preferred;
+  utterance.lang=preferred?.lang||'en-US';
+  utterance.rate=0.94;
+  utterance.pitch=1.02;
+  utterance.volume=1;
+  currentUtterance=utterance;speechMode=true;
+  utterance.onend=()=>{
+   if(currentUtterance!==utterance)return;
+   currentUtterance=null;speechMode=false;setNarratorState('idle');
+  };
+  utterance.onerror=(event)=>{
+   if(currentUtterance!==utterance)return;
+   currentUtterance=null;speechMode=false;setNarratorState('idle');
+   narratorButton.title='Device narration stopped: '+(event.error||'speech error');
+  };
+  window.speechSynthesis.speak(utterance);
+  setNarratorState('speaking');
+  narratorButton.title='Reading with your device voice. Rachel is unavailable through the current ElevenLabs plan.';
+ }
  async function readCurrentPage(){
   if(narrationState==='speaking'&&currentAudio){currentAudio.pause();setNarratorState('paused');return}
+  if(narrationState==='speaking'&&speechMode){window.speechSynthesis.pause();setNarratorState('paused');return}
   if(narrationState==='paused'&&currentAudio){
    try{await currentAudio.play();setNarratorState('speaking')}catch(e){setNarratorState('paused')}
    return;
   }
+  if(narrationState==='paused'&&speechMode){window.speechSynthesis.resume();setNarratorState('speaking');return}
   if(narrationState==='loading')return;
   stopNarration();
   const text=pageNarration[index]||'';
@@ -274,9 +306,13 @@ body{font-family:Georgia,"Times New Roman",serif;user-select:none;-webkit-user-s
     signal:activeAbort.signal
    });
    if(!response.ok){
-    let message='Natural narrator is not configured yet.';
+    let message='ElevenLabs narration is unavailable.';
     try{const data=await response.json();if(data.error)message=data.error}catch(_){}
-    throw new Error(message);
+    console.warn('ElevenLabs unavailable; using device speech:',message);
+    if(activeAbort.signal.aborted)return;
+    narrationAbort=null;
+    startDeviceNarration(text);
+    return;
    }
    const audioBlob=await response.blob();
    if(activeAbort.signal.aborted)return;
@@ -285,15 +321,21 @@ body{font-family:Georgia,"Times New Roman",serif;user-select:none;-webkit-user-s
    currentAudio=new Audio(narrationUrl);
    currentAudio.preload='auto';
    currentAudio.onended=()=>stopNarration();
-   currentAudio.onerror=()=>{stopNarration();narratorButton.title='Audio playback failed. Try again.'};
+   currentAudio.onerror=()=>{
+    stopNarration();
+    try{startDeviceNarration(text)}catch(e){narratorButton.title=e.message||'Audio playback failed.'}
+   };
    await currentAudio.play();
    setNarratorState('speaking');
   }catch(error){
    if(error.name==='AbortError')return;
    if(narrationAbort===activeAbort)narrationAbort=null;
    stopNarration();
-   narratorButton.title=error.message||'Narration could not be started.';
-   console.error('Narrator:',error);
+   console.warn('Natural narrator unavailable; using device speech:',error);
+   try{startDeviceNarration(text)}catch(fallbackError){
+    narratorButton.title=fallbackError.message||error.message||'Narration could not be started.';
+    console.error('Narrator fallback:',fallbackError);
+   }
   }
  }
  narratorButton.addEventListener('click',readCurrentPage);
